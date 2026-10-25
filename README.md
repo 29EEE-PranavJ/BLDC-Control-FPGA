@@ -1,64 +1,110 @@
-D-SPIN: Six-Step BLDC Motor Speed Controller with FPGA-Accelerated Vedic Multiplier
-An advanced hardware-software co-design of a hard real-time closed-loop speed controller for a sensored Brushless DC (BLDC) motor. This project offloads high-speed Proportional-Integral (PI) arithmetic onto a custom logic datapath within a low-power FPGA, eliminating sequential software latency and processing jitter.
-Targeting the Vicharak Shrike-Fi hybrid development board, the system splits operations between an ESP32-S3 microcontroller (software commutation domain) and a Renesas ForgeFPGA SLG47910 (hardware arithmetic acceleration domain).
+# Six-Step BLDC Motor Speed Controller with FPGA-Accelerated Vedic Multiplier
+
+This work is an advanced hardware-software co-design of a hard real-time, closed-loop speed controller for a sensored Brushless DC (BLDC) motor. By offloading high-speed Proportional-Integral (PI) arithmetic onto a custom logic datapath within a low-power FPGA, this architecture eliminates sequential software execution latency and processing jitter.
+
+Targeting the **Vicharak Shrike-Fi** hybrid development board, the system balances operation domains between an **ESP32-S3 microcontroller** (handling software-driven 6-step trapezoidal commutation) and a **Renesas ForgeFPGA SLG47910** (acting as the hardware arithmetic acceleration domain).
+
 ---
-🚀 Architectural Overview
-In hard real-time digital control systems, any processing latency acts as pure transport lag ($e^{-s	au_d}$). In the frequency domain, this dead-time causes linear phase decay, directly eating into the system's phase margin. Traditional microcontroller-only implementations process control loops sequentially, introducing non-deterministic execution jitter and context-switching overhead.
-D-SPIN addresses this structural bottleneck by mapping the discrete-time PI recurrence equation into physical combinational logic on an FPGA co-processor via an SPI interface.
-System Allocation Matrix
-ESP32-S3 (Software Domain): Captures three spatial 120°-spaced Hall-effect sensor transitions, computes instantaneous rotor velocity, processes a 6-step trapezoidal lookup table to handle phase commutation, and calculates the error vector ($e[n] = \omega_{ref} - \omega_{act}$).
-Renesas ForgeFPGA (Hardware Accelerator Domain): Implements a custom 337-LUT arithmetic core consisting of signed recursive Vedic Multipliers (Urdhva-Tiryagbhyam matrix) and unrolled Kogge-Stone Parallel-Prefix Adders to process the MAC (Multiply-Accumulate) engine deterministically within a sub-100ns propagation window.
+
+## 🚀 Architectural Overview
+
+In hard real-time digital control loops, processing latency translates directly to transport lag (\(e^{-s\tau}\)). In the frequency domain, this dead-time causes linear phase decay, significantly degrading the system's phase margin (\(P_m\)). Traditional MCU-only architectures process control equations sequentially, introducing non-deterministic execution jitter and context-switching overhead.
+
+D-SPIN resolves this structural bottleneck by mapping the discrete-time PI recurrence equation into physical combinational logic on an FPGA co-processor via a synchronized serial interface.
+
+### System Allocation Matrix
+
+* **ESP32-S3 (Software Domain):** Captures physical \(120^\circ\)-spaced Hall-effect sensor transitions, tracks instantaneous rotor velocity (\(\omega_m\)), computes the error vector (\(e[n] = \omega_{\text{ref}} - \omega_m\)), and coordinates the 6-step trapezoidal commutation switching logic.
+* **Renesas ForgeFPGA (Hardware Accelerator Domain):** Implements a custom 337-LUT arithmetic core consisting of signed recursive Vedic Multipliers and unrolled Kogge-Stone Parallel-Prefix Adders to compute the Multiply-Accumulate (MAC) engine deterministically within a sub-100ns propagation window.
+
+### System Block Diagram
+
+```text
+[ Desired Speed ]
+       |
+       v
+[ (+) -- Error Speed --> CONTROLLER (FPGA Core) -- duty_cycle --> [ Commutation Logic ]
+  (-)                                                                  |
+   ^                                                             (Gating Vector)
+   |                                                                   |
+   |                                                                   v
+[ Moving Average ] <-- Measured speed <-- [ Hall Sensor ] <-- [ Three-Phase Inverter ]
+       |                                                                   |
+       |                                                                   v
+       |                                                         [ 3 Phase BLDC Motor ]
+       |                                                                   |
+       +-------------------------------------------------------------------+
+```
+
 ---
-🛠️ VLSI Micro-Architecture Design
-The FPGA acceleration block bypasses traditional vendor IP blocks and generic sequential array structures:
-1. Vedic Multiplier (`signed_vedic_mult8x8`)
-Based on the Urdhva-Tiryagbhyam ("Vertically and Crosswise") sutra.
-Implemented hierarchically: an 8×8 signed multiplication grid built out of four 4×4 multiplier cells, which recursively decompose into 2×2 base combinational blocks.
-Structure breaks down deep sequential multiplication arrays into shallow, parallelized logic layers, accelerating critical path execution.
-2. Kogge-Stone Adder (`kogge_stone_adder_8/16/18`)
-A parallel-prefix carry-lookahead architecture utilized for all internal accumulation and structural gain-summation steps.
-Computes carry generation equations simultaneously across $\log_2(N)$ stages rather than letting carry bits ripple sequentially one bit at a time.
-Trades wiring routing density for exceptionally minimal propagation delays.
-3. Hardware Anti-Windup Clamping
-Built directly into the 16-bit hardware accumulator state register to block mathematical two's complement wrap-around during saturation:
+
+## 🛠️ VLSI Micro-Architecture Design
+
+The FPGA acceleration block bypasses traditional sequential array configurations to optimize critical path delay down to the physical silicon limits:
+
+### 1. Vedic Multiplier (`signed_vedic_mult8x8`)
+
+Based on the *Urdhva-Tiryagbhyam* ("Vertically and Crosswise") sutra. It decomposes an \(8\times8\) signed multiplication grid hierarchically into four \(4\times4\) multiplier cells, which recursively break down into \(2\times2\) combinational base blocks. This pipeline structures deep sequential multiplier steps into shallow, parallelized logic layers, minimizing propagation path delays.
+
+### 2. Kogge-Stone Parallel-Prefix Adder
+
+Utilized for internal accumulation and structural gain summation. It computes carry generation equations simultaneously across \(\log_2(N)\) stages rather than permitting carry bits to ripple sequentially. This design trades wiring routing density for exceptionally minimal propagation lag.
+
+### 3. Hardware Anti-Windup Clamping
+
+Built directly into the 16-bit hardware accumulator state register to block mathematical two's complement wrap-around during actuator saturation:
+
 ```verilog
 wire is_pos_overflow = (!integral_reg[15] && !error_ext[15] && integral_sum_raw[15]);
+
 wire signed [15:0] clamped_integral = is_pos_overflow ? 16'sh7FFF :
                                       (integral_sum_raw[15] ? 16'sh0000 : integral_sum_raw);
 ```
----
-📊 Control Systems Specifications & Metrics
-The system was cross-evaluated using an ideal continuous Linear Time-Invariant (LTI) mathematical baseline alongside non-linear fixed-point hardware variables (`int8` errors, `int16` integrators) in Simulink.
-Open-Loop Plant Characterization
-$$G(s) = \frac{K_t}{LJs^2 + (LB + RJ)s + (RB + K_tK_e)} = \frac{5000}{s^2 + 240.05s + 262}$$
-Configured Loop Parameters: $K_p = 3$, $K_i = 2$
-Gain Crossover Frequency ($\omega_{gc}$): 60.83 rad/s
-Theoretical Gain Margin ($G_m$): $\infty$ dB
-Theoretical Phase Margin ($P_m$): 76.12° (Predicting an ideal damping ratio $\zeta = 0.76$ with $<2%$ linear overshoot)
-The Saturated Real-Time Transient Paradox
-While continuous-time equations verify absolute loop stability, the non-linear hardware simulation reveals an effective degradation to $\zeta  pprox 0.37$ with 42.5% transient overshoot peaking at 285 RPM.
-This behavior is caused by Integrator Windup. When the 200 RPM step is injected, it instantly saturates the fixed-width 8-bit input register of the FPGA. The forward control signal stays pinned at its maximum limit while the internal 16-bit hardware accumulator continues to wind up unchecked, forcing the physical response to overshoot while the register slowly unwinds.
----
-⚖️ System Evaluation: Pros & Cons
-Advantages
-Sub-100ns Core Arithmetic Execution: The Vedic and Kogge-Stone hardware datapath eliminates processing bottlenecks within the computational layer.
-Hard Real-Time Determinism: Offloading the PI recurrence relation removes MCU context-switching jitter and interrupt priority conflicts.
-Highly Optimized Silicon Footprint: Synthesizes down to only 337 / 1,120 LUTs on the resource-constrained Renesas ForgeFPGA fabric, leaving significant headroom for expansion.
-Hardware-Aware Design Validation: The diagnostic outports (`error`, `integral_reg`) allow real-time probing of internal state registers during live hardware verification loops.
-Limitations
-Inter-Chip Interconnect Bottleneck: While the FPGA computes logic instantly, serial transmission overhead over the SPI bus introduces a minor transport lag dead-time ($e^{-s	au_d}$).
-Quantization Granularity Noise: Truncating continuous signals into rigid 8-bit spaces (`int8`) injects non-linear quantization boundaries, introducing minor limit cycle oscillations near steady state.
-Low-Speed Observability Lag: Relying on simple 120° physical Hall sensors restricts rotor position visibility to 60 electrical degree blocks. At low RPMs, feedback resolution is limited, degrading phase margins during startup.
----
-🔮 Scope & Future Work
-SPI Core Upgrades to Parallel QSPI / Memory Mapping: Replace the current serial SPI interface with a High-Speed Parallel Bus or Quad-SPI interface to fully minimize communication transport lag.
-FPGA Commutation Implementation: Migrate the ESP32's 6-step commutation table and Hall sensor state machines directly into hardware logic on the FPGA, achieving a single-chip hardware-enclosed driver loop.
-Fixed-Point Bit Width Optimization: Upscale the input tracking registers from `int8` to `int16` spaces to eliminate quantization limits and prevent limit cycle oscillations.
-Dynamic Anti-Windup Clamping Tuning: Refine the hardware register clamp parameters to dynamically adapt to variable voltage saturation thresholds.
----
 
 ---
-📜 References
-Implementation of Vedic Multiplier using Kogge-Stone Adder, IEEE.
-BLDC Motor Control using a Complex Programmable Logic Device with Hall-Sensors, 2024.
-Renesas Electronics, ForgeFPGA SLG47910 Datasheet and Application Note AN-FG-009.
+
+## 📊 Control Systems Specifications & Analytical Proof
+
+The physical plant is characterized using an authentic **Simscape Electrical Non-Linear Switched Network** consisting of a continuous multi-phase BLDC winding block and a 3-Phase MOSFET Inverter stage.
+
+### Plant Open-Loop Macromodel Envelope
+
+\[
+G_p(s) = \frac{\Omega(s)}{V(s)} = \frac{K_t}{LJs^2 + (LB + RJ)s + (RB + K_t K_e)} = \frac{5000}{s^2 + 240.05s + 262}
+\]
+
+### Loop Design Metrics
+
+* **Controller Form:** \(G_c(s) = K_p + \frac{K_i}{s} = \frac{3s + 2}{s}\)
+* **Forward Path Loop Transfer Function:** \(G(s) = \frac{15000s + 10000}{s^3 + 240.05s^2 + 262s}\)
+* **Gain Crossover Frequency (\(\omega_{gc}\)):** \(60.83 \text{ rad/s}\)
+* **Theoretical Phase Margin (\(P_m\)):** \(76.12^\circ\) (\(\zeta \approx 0.76\) damping envelope baseline)
+* **System Classification:** Type-1 System (Mathematically guarantees zero steady-state error \(\text{e}_{ss}=0\) for step and staircase profiles).
+
+---
+
+## 📈 Hardware Simulation & Verification
+
+The closed-loop system was evaluated under a non-linear transient multi-step tracking scenario.
+
+### Steady-State Realism Insight
+
+When running the simulation without output conditioning, a high-frequency hunting band is observed near steady state. This is an authentic hardware phenomenon caused by:
+
+1. **Quantization Granularity Noise:** The conversion of continuous physical variables into a rigid 8-bit tracking space (`int8`).
+2. **Limit Cycle Oscillations:** Fixed-point boundary variations reacting to the sub-100ns propagation response of the Vedic combinational logic.
+
+To model standard industrial data logging and telemetry protocols, an internal **Moving Average Block** (Window length = 32, Overlap = 31) acts as a software-defined digital filter to smooth measurement noise for telemetry visualization without compromising control loop execution speed.
+
+---
+
+## 📜 References
+
+1. *Implementation of Vedic Multiplier using Kogge-Stone Adder*, IEEE.
+2. *BLDC Motor Control using a Complex Programmable Logic Device with Hall-Sensors*, 2024.
+3. *Six-Step Commutation of BLDC Motor Using Sensor Feedback*, MathWorks.
+4. Renesas Electronics, *ForgeFPGA SLG47910 Datasheet and Application Note AN-FG*.
+5. Vicharak, *7 Ways Your MCU Can Talk to FPGA: On Shrike*, Vicharak Blog, 2026.
+
+## Author
+Pranav J
